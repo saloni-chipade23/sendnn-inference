@@ -337,9 +337,11 @@ class TestEnvOverride:
 
 def test_verify_sequences_run_one_batched_row_per_query_token(monkeypatch, default_vllm_config):
     """Each verify token is its own row, at its own query row and its own causal cutoff."""
-    from spyre_testing_plugin.attn_helpers import _padded_mask_metadata
+    from spyre_testing_plugin.attn_helpers import _padded_mask_metadata, use_per_bucket_decode
     from vllm.config import get_current_vllm_config
 
+    # The per-bucket layout, whose rows are the batch axis; shared-slot kernels batch at B=1.
+    use_per_bucket_decode(monkeypatch)
     monkeypatch.setenv("SPYRE_ATTN_KV_BUCKETS", "512,1024,2048")
     monkeypatch.setenv("SPYRE_BATCHED_DECODE", "1")
     monkeypatch.setenv("SPYRE_JAGGED_DECODE", "0")
