@@ -405,15 +405,23 @@ def _draft_decode(g, advance: bool):
     num_rejected = torch.randint(0, 3, (num_reqs,), generator=g, dtype=torch.int32)
 
     def run(s):
-        sp.prepare_decode_inputs(
-            draft_tokens[:num_reqs, 0],
-            target_seq_lens,
-            num_rejected,
-            buffers,
-            s["sample_src_positions"],
-            max_model_len,
-            max_reqs,
+        # Upstream's method reads its inputs from the speculator; the kernel's launch needs
+        # only these attributes.
+        speculator = types.SimpleNamespace(
+            draft_tokens=draft_tokens,
+            input_buffers=buffers,
+            sample_src_positions=s["sample_src_positions"],
+            max_model_len=max_model_len,
+            max_num_reqs=max_reqs,
             advance_draft_positions=advance,
+        )
+        sp.TargetDependentARSpeculator._prepare_decode_inputs(
+            speculator,
+            types.SimpleNamespace(seq_lens=target_seq_lens),
+            num_rejected,
+            num_reqs,
+            False,
+            None,
         )
 
     return run, state
@@ -458,7 +466,8 @@ def _draft_update(g, step: int, advance: bool):
             buffers,
             s["sample_src_positions"],
             num_reqs,
-            max_model_len,
+            # A scalar device tensor upstream: the limit can shrink after capture.
+            torch.tensor(max_model_len, dtype=torch.int32),
             steps,
             advance_draft_positions=advance,
         )

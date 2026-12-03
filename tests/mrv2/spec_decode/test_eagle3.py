@@ -99,15 +99,14 @@ def _fake_prepare_prefill(last_token_indices, step, buffers, batch, *args):
     step.fill_(0)
 
 
-def _fake_prepare_decode(
-    first, seq_lens, rejected, buffers, sample_src, max_len, max_reqs, advance_draft_positions
-):
-    n = first.shape[0]
-    buffers.input_ids[:n] = first
-    sample_src[:n] += 1
-    buffers.query_start_loc[: n + 1] = torch.arange(n + 1)
-    if advance_draft_positions:
-        buffers.positions[:n] += 1
+def _fake_prepare_decode(self, input_batch, num_rejected, num_reqs, skip_attn, batch_desc):
+    """Upstream's _prepare_decode_inputs: it reads the first draft and the buffers off self."""
+    n = self.draft_tokens[:num_reqs, 0].shape[0]
+    self.input_buffers.input_ids[:n] = self.draft_tokens[:num_reqs, 0]
+    self.sample_src_positions[:n] += 1
+    self.input_buffers.query_start_loc[: n + 1] = torch.arange(n + 1)
+    if self.advance_draft_positions:
+        self.input_buffers.positions[:n] += 1
 
 
 def _fake_update(
@@ -135,7 +134,9 @@ def speculator(monkeypatch):
 
     monkeypatch.setattr(spec_decode, "set_forward_context", set_forward_context)
     monkeypatch.setattr(spec_decode, "prepare_prefill_inputs", _fake_prepare_prefill)
-    monkeypatch.setattr(spec_decode, "prepare_decode_inputs", _fake_prepare_decode)
+    monkeypatch.setattr(
+        spec_decode.SpyreEagleSpeculator, "_prepare_decode_inputs", _fake_prepare_decode
+    )
     monkeypatch.setattr(spec_decode, "update_draft_inputs", _fake_update)
 
     s = SpyreEagleSpeculator.__new__(SpyreEagleSpeculator)
@@ -144,6 +145,7 @@ def speculator(monkeypatch):
     s.contexts = contexts
     s.model = _Head(builder)
     s.vllm_config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=4096))
+    s.max_model_len_gpu = torch.tensor(4096, dtype=torch.int32)
     s.num_speculative_steps = STEPS
     s.max_num_reqs = 4
     s.draft_logits = None
@@ -270,7 +272,7 @@ def test_greedy_drafts_are_target_ids_through_d2t(speculator):
 
 
 def test_probabilistic_drafts_go_through_upstreams_sampler(speculator):
-    speculator.draft_logits = torch.zeros(4, STEPS, 10)
+    speculator.draft_logits = SimpleNamespace(values=torch.zeros(4, STEPS, 10), row_mapping=None)
     sampled = []
 
     def sample_draft(hidden_states, sample_src_positions, idx_mapping, *args):

@@ -42,7 +42,6 @@ from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
     TargetDependentARSpeculator,
-    prepare_decode_inputs,
     prepare_prefill_inputs,
     update_draft_inputs,
 )
@@ -57,10 +56,7 @@ from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.kv_cache_setup import with_kv_sharing_layer_specs
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
 from spyre_inference.v1.worker.spyre.attn_groups import split_by_window
-from spyre_inference.v1.worker.spyre_model_runner import (  # shared with V1; moves at the flip
-    _SpyreModelWrapper,
-    model_dtype,
-)
+from spyre_inference.v1.worker.spyre.model_wrapper import _SpyreModelWrapper, model_dtype
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer, logits_row_buckets
 
 if TYPE_CHECKING:
@@ -719,19 +715,10 @@ class SpyreEagleSpeculator(_SpyreTargetDependentARSpeculator, EagleSpeculator):
         if steps == 1:
             return self.draft_tokens[:num_reqs]
 
-        prepare_decode_inputs(
-            self.draft_tokens[:num_reqs, 0],
-            input_batch.seq_lens,
-            num_rejected,
-            buffers,
-            self.sample_src_positions,
-            self.max_model_len,
-            self.max_num_reqs,
-            advance_draft_positions=self.advance_draft_positions,
-        )
         batch_desc = BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE, num_tokens=num_reqs, num_reqs=num_reqs
         )
+        self._prepare_decode_inputs(input_batch, num_rejected, num_reqs, skip_attn, batch_desc)
         query_start_loc = buffers.query_start_loc[: num_reqs + 1]
         # The decode passes run on the body bucket over num_reqs rows.
         padded = model.padded_rows(num_reqs)
@@ -771,7 +758,7 @@ class SpyreEagleSpeculator(_SpyreTargetDependentARSpeculator, EagleSpeculator):
                 buffers,
                 self.sample_src_positions,
                 num_reqs,
-                self.max_model_len,
+                self.max_model_len_gpu,
                 steps,
                 advance_draft_positions=self.advance_draft_positions,
             )
