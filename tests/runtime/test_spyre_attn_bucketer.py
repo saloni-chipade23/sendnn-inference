@@ -349,7 +349,10 @@ def test_verify_sequences_run_one_batched_row_per_query_token(monkeypatch, defau
         vllm_config,
         "speculative_config",
         SimpleNamespace(
-            num_speculative_tokens=4, parallel_drafting=False, use_gemma4_mtp=lambda: True
+            num_speculative_tokens=4,
+            max_num_new_slots_for_drafting=0,
+            parallel_drafting=False,
+            use_gemma4_mtp=lambda: True,
         ),
     )
 
