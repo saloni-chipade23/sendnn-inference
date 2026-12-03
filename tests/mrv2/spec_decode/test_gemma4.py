@@ -71,11 +71,19 @@ def test_a_bucket_sized_draft_forward_is_not_padded() -> None:
 
 
 @pytest.mark.parametrize(
-    ("gemma4_mtp", "cls"), [(True, "SpyreGemma4Speculator"), (False, "SpyreDFlashSpeculator")]
+    ("method", "gemma4_mtp", "cls"),
+    [
+        ("mtp", True, "SpyreGemma4Speculator"),
+        ("eagle3", False, "SpyreEagleSpeculator"),
+        ("eagle", False, "SpyreEagleSpeculator"),
+        ("dflash", False, "SpyreDFlashSpeculator"),
+    ],
 )
-def test_init_speculator_dispatches_on_the_method(monkeypatch, gemma4_mtp, cls) -> None:
-    for name in ("SpyreGemma4Speculator", "SpyreDFlashSpeculator"):
+def test_init_speculator_dispatches_on_the_method(monkeypatch, method, gemma4_mtp, cls) -> None:
+    for name in ("SpyreGemma4Speculator", "SpyreEagleSpeculator", "SpyreDFlashSpeculator"):
         monkeypatch.setattr(spec_decode, name, lambda *args, name=name: name)
-    config = SimpleNamespace(speculative_config=SimpleNamespace(use_gemma4_mtp=lambda: gemma4_mtp))
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(method=method, use_gemma4_mtp=lambda: gemma4_mtp)
+    )
     device = torch.device("cpu")
     assert spec_decode.init_speculator(config, device, device) == cls  # ty: ignore[invalid-argument-type]

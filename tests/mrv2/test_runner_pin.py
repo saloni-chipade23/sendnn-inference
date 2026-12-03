@@ -122,11 +122,13 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress and Gemma-4 MTP",
+            "speculative decoding other than DFlash/XPress, Gemma-4 MTP and EAGLE-3",
             lambda c: setattr(
                 c,
                 "speculative_config",
-                SimpleNamespace(use_dflash=lambda: False, use_gemma4_mtp=lambda: False),
+                SimpleNamespace(
+                    method="ngram", use_dflash=lambda: False, use_gemma4_mtp=lambda: False
+                ),
             ),
             id="spec-decode-non-dflash",
         ),
@@ -187,6 +189,29 @@ def test_gemma4_mtp_passes_the_v2_feature_check(
         use_dflash=lambda: False, use_gemma4_mtp=lambda: True
     )
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+@pytest.mark.parametrize("method", ["eagle3", "eagle"])
+def test_eagle_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig, method: str
+) -> None:
+    """EAGLE-1 passes too: validate_eagle3_config refuses it later, with a reason."""
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method=method, use_dflash=lambda: False, use_gemma4_mtp=lambda: False
+    )
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_eagle_on_the_v1_runner_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v1")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="eagle3", use_dflash=lambda: False, use_gemma4_mtp=lambda: False
+    )
+    with pytest.raises(ValueError, match="EAGLE-3 requires SPYRE_MODEL_RUNNER=v2"):
+        TorchSpyrePlatform.check_and_update_config(vllm_config)
 
 
 def test_v2_check_and_update_config_runs_the_feature_check(

@@ -644,7 +644,7 @@ class SpyreAttentionMetadataBuilder(AttentionMetadataBuilder[SpyreAttentionMetad
             kv_pages=vllm_config.cache_config.num_gpu_blocks,
         )
 
-        # A Gemma-4 MTP verify row (1 + num_speculative_tokens queries) is a decode too:
+        # A Gemma-4 MTP or EAGLE verify row (1 + num_speculative_tokens queries) is a decode too:
         # build() runs each of its query tokens as its own batched-decode row.
         self._init_reorder_batch_threshold(
             reorder_batch_threshold=1,

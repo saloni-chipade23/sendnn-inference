@@ -382,9 +382,12 @@ def _resolve_buckets(
 
 def speculative_verify_len(vllm_config: VllmConfig) -> int:
     """Query rows a speculative verify step gives each decode: 1 + num_speculative_tokens
-    for Gemma-4 MTP, whose verification runs on the batched decode kernel, else 1."""
+    for Gemma-4 MTP and EAGLE, whose verification runs on the batched decode kernel,
+    else 1."""
+    from spyre_inference.v1.spec_decode.config import verifies_on_batched_decode
+
     spec = vllm_config.speculative_config
-    if spec is None or not spec.use_gemma4_mtp():
+    if spec is None or not verifies_on_batched_decode(spec):
         return 1
     return 1 + spec.num_speculative_tokens
 

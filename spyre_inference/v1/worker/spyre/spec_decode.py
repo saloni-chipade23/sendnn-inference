@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MRV2: the DFlash/XPress speculator (vllm/v1/worker/gpu/spec_decode/dflash/speculator.py)
-and the Gemma-4 MTP one (vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py).
+"""MRV2: the DFlash/XPress speculator (vllm/v1/worker/gpu/spec_decode/dflash/speculator.py),
+the Gemma-4 MTP one (vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py) and the EAGLE
+one (vllm/v1/worker/gpu/spec_decode/eagle/speculator.py).
 
 Upstream's propose() and its input-prep kernels run as-is; the overrides keep the draft
 on Spyre and on shapes warmup compiled.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -29,17 +32,27 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.forward_context import set_forward_context
+from vllm.logger import init_logger
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer, get_shared_kv_cache_layers
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
 from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
-from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import prepare_prefill_inputs
+from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+    TargetDependentARSpeculator,
+    prepare_decode_inputs,
+    prepare_prefill_inputs,
+    update_draft_inputs,
+)
 
 from spyre_inference.custom_ops.linear import SpyreTransposedWeightMethod
 from spyre_inference.custom_ops.utils import convert
+from spyre_inference.models import check_spyre_model
 from spyre_inference.v1.attention import attn_layer
 from spyre_inference.v1.attention.backends.spyre_attn import SpyreAttentionMetadataBuilder
+from spyre_inference.v1.spec_decode.config import uses_eagle
 from spyre_inference.v1.worker.compile_granularity import compile_for_spyre
 from spyre_inference.v1.worker.kv_cache_setup import with_kv_sharing_layer_specs
 from spyre_inference.v1.worker.model_load import move_model_to_spyre
@@ -51,7 +64,10 @@ from spyre_inference.v1.worker.spyre_model_runner import (  # shared with V1; mo
 from spyre_inference.v1.worker.spyre_shape_bucketer import SpyreShapeBucketer, logits_row_buckets
 
 if TYPE_CHECKING:
+    from spyre_inference.models.eagle3 import SpyreEagle3LlamaForCausalLM
     from spyre_inference.models.qwen3_dflash import SpyreDFlashQwen3ForCausalLM
+
+logger = init_logger(__name__)
 
 
 def init_speculator(
@@ -63,6 +79,8 @@ def init_speculator(
     # The platform refuses every other method on V2 (_reject_unsupported_v2_features).
     if spec.use_gemma4_mtp():
         return SpyreGemma4Speculator(vllm_config, device, spyre_device)
+    if uses_eagle(spec):
+        return SpyreEagleSpeculator(vllm_config, device, spyre_device)
     return SpyreDFlashSpeculator(vllm_config, device, spyre_device)
 
 
@@ -273,7 +291,8 @@ def _replicate_projections(predictor: Any) -> None:
 
 
 class SpyreDraftModelWrapper(_SpyreModelWrapper):
-    """The Gemma-4 drafter's boundary, which also takes the target's hidden state.
+    """A target-dependent drafter's boundary (Gemma-4 MTP, EAGLE), which also takes the
+    target's hidden state.
 
     Every input is padded here onto a compiled body bucket, and outputs come back to the
     host before the trim, avoiding a dim-0 slice on device. With ``on_device`` they stay
@@ -313,12 +332,15 @@ class SpyreDraftModelWrapper(_SpyreModelWrapper):
         return tuple(convert(t, device="cpu")[:num_tokens] for t in result)
 
 
-class SpyreGemma4Speculator(Gemma4Speculator):
-    """Upstream's Gemma-4 MTP speculator, with the drafter on Spyre.
+class _SpyreTargetDependentARSpeculator(TargetDependentARSpeculator):
+    """What the drafters on upstream's TargetDependentARSpeculator (Gemma-4 MTP, EAGLE)
+    share on Spyre: where the drafter runs, not how it drafts.
 
     Upstream loads the drafter on the host, sharing the target's embedding (already on
-    Spyre); load_model then moves it to Spyre and compiles it per block like the target.
-    Its layers read the target's KV pages and are causal, so they need no override.
+    Spyre); the subclass then moves it to Spyre and compiles it per block like the target,
+    and load_model wraps it so each draft forward pads onto a body bucket warmup compiled.
+    propose() and set_attn() stay per drafter: Gemma-4 MTP reads the target's KV pages at
+    fixed positions, while EAGLE writes KV of its own one position further each step.
     """
 
     def __init__(
@@ -327,12 +349,7 @@ class SpyreGemma4Speculator(Gemma4Speculator):
         super().__init__(vllm_config, device)
         self.spyre_device = spyre_device
 
-    def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
-        model = super().load_draft_model(target_model, target_attn_layer_names)
-        # Its centroid top-k and vocabulary gather have no Spyre lowering; the full
-        # draft-dim lm_head is cheap at a few rows, and its argmax is the unmasked one.
-        model.masked_embedding = None
-        _replicate_projections(model.model)
+    def _place_on_spyre(self, model: nn.Module) -> nn.Module:
         move_model_to_spyre(model, self.spyre_device)
         compiled, _ = compile_for_spyre(model, self.vllm_config)
         return compiled
@@ -351,6 +368,21 @@ class SpyreGemma4Speculator(Gemma4Speculator):
             shape_bucketer=bucketer,
             model_dtype=model_dtype(self.draft_model_config),
         )
+
+
+class SpyreGemma4Speculator(_SpyreTargetDependentARSpeculator, Gemma4Speculator):
+    """Upstream's Gemma-4 MTP speculator, with the drafter on Spyre.
+
+    Its layers read the target's KV pages and are causal, so they need no override.
+    """
+
+    def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
+        model = super().load_draft_model(target_model, target_attn_layer_names)
+        # Its centroid top-k and vocabulary gather have no Spyre lowering; the full
+        # draft-dim lm_head is cheap at a few rows, and its argmax is the unmasked one.
+        model.masked_embedding = None
+        _replicate_projections(model.model)
+        return self._place_on_spyre(model)
 
     def set_attn(self, model_state, kv_cache_config, block_tables, *args, **kwargs) -> None:
         # Every draft layer shares a target layer's KV, which upstream's init_attn_backend
@@ -484,4 +516,263 @@ class SpyreGemma4Speculator(Gemma4Speculator):
             self.draft_tokens[:num_reqs, step] = tokens
             input_ids = tokens.to(input_ids.dtype)
             sample_src_positions = sample_src_positions + 1
+        return self.draft_tokens[:num_reqs]
+
+
+def _keep_declared_copy(eagle: nn.Module, flag: str, draft: Any, target: Any) -> bool:
+    """Spyre's ``_should_share``: share the target's copy only when the drafter has none.
+
+    Upstream also shares a copy the drafter declares when ``torch.equal`` finds it equal
+    to the target's, but the target's is already on Spyre, in Spyre's weight layout, while
+    the drafter's is still on the host. Keeping the drafter's own copy is always correct;
+    it only costs the card the memory a match would have saved.
+    """
+    if not getattr(eagle, flag, False):
+        return True
+    logger.info_once(
+        "The EAGLE drafter keeps its own %s rather than the target's.",
+        flag.removeprefix("has_own_"),
+    )
+    return False
+
+
+@contextmanager
+def _keep_declared_draft_copies() -> Iterator[None]:
+    # load_eagle_model and maybe_share_target_embed reach it as a module global.
+    original = eagle_utils._should_share
+    eagle_utils._should_share = _keep_declared_copy  # ty: ignore[invalid-assignment]
+    try:
+        yield
+    finally:
+        eagle_utils._should_share = original
+
+
+class SpyreEagleSpeculator(_SpyreTargetDependentARSpeculator, EagleSpeculator):
+    """Upstream's EAGLE speculator, with the head on Spyre writing KV of its own there.
+
+    propose() is upstream's, run on Spyre's shapes. A first pass over the target's whole
+    padded batch, on the target's attention metadata, writes the head's KV at every new
+    target position and drafts the first token from each request's last accepted row.
+    Each further draft is a one-row-per-request pass that writes KV one position further
+    on, so its slots and attention metadata are rebuilt every step; Gemma-4 MTP's single
+    build serves only because its positions never move (advance_draft_positions).
+
+    Greedy drafts take the argmax over the head's draft vocabulary and map only the chosen
+    ids through ``d2t``; probabilistic drafts build the full-vocabulary logits the rejection
+    sampler reads, on the host, where SpyreLogitsProcessor already left them.
+    """
+
+    def load_draft_model(self, target_model: nn.Module, target_attn_layer_names: set[str]):
+        with _keep_declared_draft_copies():
+            model = super().load_draft_model(target_model, target_attn_layer_names)
+        # A head built as upstream's class (registration ran too late) lacks the Spyre
+        # vocabulary path and would fail later, less clearly.
+        check_spyre_model(model, self.draft_model_config.architecture)
+        head = cast("SpyreEagle3LlamaForCausalLM", model)
+        if head.draft_to_target is not None and not getattr(head, "has_own_lm_head", False):
+            raise ValueError(
+                "A reduced-vocabulary EAGLE-3 head must carry its own lm_head: the target's "
+                "would project onto the full vocabulary that d2t indexes into"
+            )
+        head.prepare_for_spyre()
+        return self._place_on_spyre(model)
+
+    def set_attn(self, model_state, kv_cache_config, block_tables, *args, **kwargs) -> None:
+        # The head's attention layers have KV pages of their own, allocated beside the
+        # target's (kv_cache.py), so unlike Gemma-4 MTP no layer spec is remapped.
+        super().set_attn(model_state, kv_cache_config, block_tables, *args, **kwargs)
+        # Splits within each KV cache group, so upstream's group ids hold.
+        split_by_window(
+            self.attn_groups, self.attn_vllm_config, self.device, block_tables.block_sizes
+        )
+
+    def _publish_draft_slots(
+        self, width: int, slot_mappings: dict[str, torch.Tensor] | None
+    ) -> None:
+        """Point the head's next KV write at ``slot_mappings``, padded to ``width`` rows.
+
+        The head's layers read the slots of this speculator's builders, which set_attn
+        installs after the target's, so a pass on the target's metadata would otherwise
+        write wherever the previous draft step pointed. Rows past ``slot_mappings``, and
+        every row when it is None (a dummy run), write the null block: upstream's
+        PAD_SLOT_ID, which publishing clamps there.
+        """
+        for group in (g for groups in self.attn_groups for g in groups):
+            if slot_mappings is None:
+                slots = torch.full((width,), -1, dtype=torch.int64)
+            else:
+                slots = slot_mappings[group.layer_names[0]][:width].to(torch.int64)
+                slots = F.pad(slots, (0, width - slots.shape[0]), value=-1)
+            builder = cast(SpyreAttentionMetadataBuilder, group.get_metadata_builder())
+            builder.publish_slot_mapping(slots)
+
+    def _draft(
+        self,
+        hidden_states: torch.Tensor,
+        sample_src_positions: torch.Tensor,
+        idx_mapping: torch.Tensor,
+    ) -> torch.Tensor:
+        """One draft per row of ``hidden_states``, in target ids, on the host."""
+        model = cast(SpyreDraftModelWrapper, self.model)
+        if self.draft_logits is None:
+            # Upstream's greedy sample_draft also feeds the acceptance estimator, which
+            # only adaptive verification builds, and validate_eagle3_config refuses that.
+            # The wrapper pads the rows onto a row bucket warmup compiled the head at.
+            logits = model.compute_logits(hidden_states, draft_vocab=True)
+            return model.greedy_draft_ids(logits)
+        return self.sample_draft(
+            hidden_states,
+            sample_src_positions,
+            idx_mapping,
+            self.temperature,
+            self.seeds,
+            self.current_draft_step,
+            self.draft_logits,
+        )
+
+    @torch.inference_mode()
+    def propose(
+        self,
+        input_batch,
+        attn_metadata,
+        slot_mappings,
+        last_hidden_states,
+        aux_hidden_states,
+        num_sampled,
+        num_rejected,
+        last_sampled,
+        next_prefill_tokens,
+        temperature,
+        seeds,
+        dp_sync_state=None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs=None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        num_reqs = input_batch.num_reqs
+        steps = self.num_speculative_steps
+        if num_speculative_tokens is not None:
+            steps = num_speculative_tokens
+        # Warmup's decoder dummies skip attention and build no metadata.
+        skip_attn = dummy_run and skip_attn_for_dummy_run
+        max_seq_len = int(input_batch.seq_lens_cpu_upper_bound[:num_reqs].max())
+        self.draft_max_seq_len = min(max_seq_len + steps, self.max_model_len)
+        self._copy_request_inputs(
+            num_reqs, input_batch.idx_mapping, temperature, seeds, dummy_run=dummy_run
+        )
+        buffers = self.input_buffers
+        prepare_prefill_inputs(
+            self.last_token_indices,
+            self.current_draft_step,
+            buffers,
+            input_batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            self.max_num_reqs,
+        )
+        model = cast(SpyreDraftModelWrapper, self.model)
+
+        # The first pass. The fused target state stays on Spyre, at the target's padded
+        # width, which is the body bucket this pass runs at.
+        assert aux_hidden_states, "Spyre EAGLE-3 requires the target's auxiliary hidden states"
+        hidden_states = model.combine_hidden_states(torch.cat(aux_hidden_states, dim=-1))
+        num_tokens = hidden_states.shape[0]
+        if skip_attn:
+            first_metadata = first_slots = None
+        else:
+            missing = sorted(self.draft_attn_layer_names - set(attn_metadata))
+            if missing:
+                raise RuntimeError(
+                    f"The target step built no attention metadata for draft layers {missing}"
+                )
+            first_metadata, first_slots = attn_metadata, slot_mappings
+        self._publish_draft_slots(num_tokens, first_slots)
+        with set_forward_context(
+            first_metadata, self.vllm_config, num_tokens=num_tokens, slot_mapping=first_slots
+        ):
+            last_hidden, feedback = model(
+                input_ids=buffers.input_ids[:num_tokens],
+                positions=buffers.positions[:num_tokens],
+                hidden_states=hidden_states,
+            )
+        if steps == 0:
+            # No drafts this step; the pass kept the head's KV in step with the target's.
+            self.draft_tokens[:num_reqs].fill_(-1)
+            return self.draft_tokens[:num_reqs]
+
+        # Each request's last accepted row: its output drafts the first token, and its
+        # pre-norm state feeds the next pass.
+        rows = self.last_token_indices[:num_reqs]
+        positions = buffers.positions[rows]
+        sample_src_positions = positions + 1
+        idx_mapping = self.idx_mapping[:num_reqs]
+        self.draft_tokens[:num_reqs, 0] = self._draft(
+            last_hidden[rows], sample_src_positions, idx_mapping
+        )
+        self.hidden_states[:num_reqs] = feedback[rows]
+        buffers.positions[:num_reqs] = positions
+        self.sample_src_positions[:num_reqs] = sample_src_positions
+        if steps == 1:
+            return self.draft_tokens[:num_reqs]
+
+        prepare_decode_inputs(
+            self.draft_tokens[:num_reqs, 0],
+            input_batch.seq_lens,
+            num_rejected,
+            buffers,
+            self.sample_src_positions,
+            self.max_model_len,
+            self.max_num_reqs,
+            advance_draft_positions=self.advance_draft_positions,
+        )
+        batch_desc = BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE, num_tokens=num_reqs, num_reqs=num_reqs
+        )
+        query_start_loc = buffers.query_start_loc[: num_reqs + 1]
+        # The decode passes run on the body bucket over num_reqs rows.
+        padded = model.padded_rows(num_reqs)
+        for step in range(1, steps):
+            draft_metadata = draft_slots = None
+            if not skip_attn:
+                # This step's KV goes one position past the last one's.
+                slots = self.block_tables.compute_slot_mappings(
+                    idx_mapping, query_start_loc, buffers.positions[:num_reqs], num_reqs
+                )
+                draft_slots = build_slot_mappings_by_layer(slots, self.kv_cache_config)
+                draft_metadata = self._build_uniform_attn_metadata(
+                    batch_desc=batch_desc,
+                    num_reqs=num_reqs,
+                    num_query_per_req=1,
+                    seq_lens_cpu_upper_bound=input_batch.seq_lens_cpu_upper_bound,
+                    step=step,
+                )
+            # After the build, which publishes the real rows only.
+            self._publish_draft_slots(padded, draft_slots)
+            self.current_draft_step.fill_(step)
+            with set_forward_context(
+                draft_metadata, self.vllm_config, num_tokens=num_reqs, slot_mapping=draft_slots
+            ):
+                last_hidden, feedback = model(
+                    input_ids=buffers.input_ids[:num_reqs],
+                    positions=buffers.positions[:num_reqs],
+                    hidden_states=self.hidden_states[:num_reqs],
+                )
+            tokens = self._draft(last_hidden, self.sample_src_positions[:num_reqs], idx_mapping)
+            update_draft_inputs(
+                tokens,
+                self.current_draft_step,
+                feedback,
+                self.draft_tokens,
+                self.hidden_states,
+                buffers,
+                self.sample_src_positions,
+                num_reqs,
+                self.max_model_len,
+                steps,
+                advance_draft_positions=self.advance_draft_positions,
+            )
         return self.draft_tokens[:num_reqs]

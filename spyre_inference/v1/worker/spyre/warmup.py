@@ -240,7 +240,8 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
                 builders.update(dict.fromkeys(group.layer_names, builder))
     causal_by_layer = dict.fromkeys(builders, True)
     draft = getattr(runner.speculator, "model", None)
-    # Gemma-4 MTP's drafter has no KV layers of its own: its layers read the target's, causal.
+    # DFlash and EAGLE drafters name their own KV layers (EAGLE's are all causal); Gemma-4
+    # MTP's has none of its own: its layers read the target's, causal.
     if hasattr(draft, "get_draft_kv_cache_layer_names"):
         causal_by_layer.update(
             zip(draft.get_draft_kv_cache_layer_names(), draft.get_draft_attn_causal(), strict=True)

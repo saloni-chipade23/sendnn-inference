@@ -34,7 +34,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
     SpyrePagedKVCache,
     allocate_staging_buffers,
 )
-from spyre_inference.v1.spec_decode.config import validate_dflash_config
+from spyre_inference.v1.spec_decode.config import validate_dflash_config, validate_eagle3_config
 from spyre_inference.v1.worker.model_load import rewarm_after_reload
 from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
@@ -48,6 +48,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         validate_dflash_config(vllm_config)
+        validate_eagle3_config(vllm_config)
         super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
         if self.speculator is not None:
