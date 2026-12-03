@@ -347,8 +347,7 @@ class _SpyreTargetDependentARSpeculator(TargetDependentARSpeculator):
 
     def _place_on_spyre(self, model: nn.Module) -> nn.Module:
         move_model_to_spyre(model, self.spyre_device)
-        compiled, _ = compile_for_spyre(model, self.vllm_config)
-        return compiled
+        return compile_for_spyre(model, self.vllm_config)
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)

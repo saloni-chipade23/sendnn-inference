@@ -375,6 +375,21 @@ def test_the_head_is_prepared_and_placed_on_spyre(loader, reduced, own_head):
     assert loader(model) == ("on spyre", model) and model.prepared
 
 
+def test_placing_the_head_moves_it_then_returns_what_compile_for_spyre_returns(monkeypatch):
+    """compile_for_spyre returns the model alone, not a (model, count) pair."""
+    calls = []
+    compiled = object()
+    monkeypatch.setattr(spec_decode, "move_model_to_spyre", lambda m, d: calls.append(("move", d)))
+    monkeypatch.setattr(
+        spec_decode, "compile_for_spyre", lambda m, c: calls.append("compile") or compiled
+    )
+    s = SpyreEagleSpeculator.__new__(SpyreEagleSpeculator)
+    s.spyre_device = "spyre:0"
+    s.vllm_config = None
+    assert s._place_on_spyre(object()) is compiled
+    assert calls == [("move", "spyre:0"), "compile"]
+
+
 def test_a_reduced_vocabulary_head_without_its_own_lm_head_is_refused(loader):
     with pytest.raises(ValueError, match="must carry its own lm_head"):
         loader(_LoadedHead(reduced=True, own_head=False))
